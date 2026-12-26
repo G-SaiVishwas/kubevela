@@ -1892,6 +1892,11 @@ func applyComponentHealthToServices(ctx monitorContext.Context, handler *AppHand
 	for idx, svc := range handler.services {
 		if component, exists := componentMap[svc.Name]; exists {
 			_, status, _, _, err := healthCheck(ctx, component, nil, svc.Cluster, svc.Namespace)
+			// With no placement namespace, the service records the Application's own one.
+			// If nothing was applied there, read where the template put it, like vela-system.
+			if err == nil && status == nil && svc.Namespace == handler.app.Namespace {
+				_, status, _, _, err = healthCheck(ctx, component, nil, svc.Cluster, "")
+			}
 			if err != nil {
 				ctx.Error(err, "Failed to collect health status")
 			} else if status != nil {

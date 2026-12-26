@@ -218,6 +218,57 @@ func Test_applyComponentHealthToServices(t *testing.T) {
 	}
 }
 
+func Test_applyComponentHealthToServicesRetriesEmptyOverride(t *testing.T) {
+	type call struct{ cluster, ns string }
+	const appNs = "install-ns"
+	comp := common.ApplicationComponent{Name: "cache", Type: "webservice", Properties: &runtime.RawExtension{Raw: []byte(`{}`)}}
+	recorded := common.ApplicationComponentStatus{Name: "cache", Namespace: appNs, Cluster: "east", Healthy: true, Message: "Ready:3/3"}
+	retryStatus := &common.ApplicationComponentStatus{Healthy: true, Message: "Ready:1/1"}
+
+	run := func(t *testing.T, svc common.ApplicationComponentStatus, first *common.ApplicationComponentStatus, firstErr error) ([]call, common.ApplicationComponentStatus) {
+		t.Helper()
+		var calls []call
+		handler := &AppHandler{app: &v1beta1.Application{}, services: []common.ApplicationComponentStatus{svc}}
+		handler.app.Namespace = appNs
+		healthCheck := func(ctx context.Context, c common.ApplicationComponent, patcher *cue.Value, clusterName string, overrideNamespace string) (bool, *common.ApplicationComponentStatus, *unstructured.Unstructured, []*unstructured.Unstructured, error) {
+			calls = append(calls, call{cluster: clusterName, ns: overrideNamespace})
+			if len(calls) == 1 {
+				return false, first, nil, nil, firstErr
+			}
+			return false, retryStatus, nil, nil, nil
+		}
+		applyComponentHealthToServices(monitorContext.NewTraceContext(context.Background(), "test"), handler, map[string]common.ApplicationComponent{svc.Name: comp}, healthCheck)
+		return calls, handler.services[0]
+	}
+
+	t.Run("retries with an empty override when the first check finds nothing in the app namespace", func(t *testing.T) {
+		calls, svc := run(t, recorded, nil, nil)
+		assert.Equal(t, []call{{cluster: "east", ns: appNs}, {cluster: "east", ns: ""}}, calls)
+		assert.True(t, svc.Healthy)
+		assert.Equal(t, "Ready:1/1", svc.Message)
+	})
+	t.Run("does not retry when the first check already returned a status", func(t *testing.T) {
+		calls, svc := run(t, recorded, &common.ApplicationComponentStatus{Healthy: false, Message: "Ready:0/1"}, nil)
+		assert.Equal(t, []call{{cluster: "east", ns: appNs}}, calls)
+		assert.False(t, svc.Healthy)
+		assert.Equal(t, "Ready:0/1", svc.Message)
+	})
+	t.Run("does not retry when the first check returned an error", func(t *testing.T) {
+		calls, svc := run(t, recorded, nil, errors.New("render failed"))
+		assert.Equal(t, []call{{cluster: "east", ns: appNs}}, calls)
+		assert.True(t, svc.Healthy)
+		assert.Equal(t, "Ready:3/3", svc.Message)
+	})
+	t.Run("does not retry when the service is in another namespace", func(t *testing.T) {
+		other := recorded
+		other.Namespace = "other-ns"
+		calls, svc := run(t, other, nil, nil)
+		assert.Equal(t, []call{{cluster: "east", ns: "other-ns"}}, calls)
+		assert.True(t, svc.Healthy)
+		assert.Equal(t, "Ready:3/3", svc.Message)
+	})
+}
+
 func TestFilterRemovedComponentsFromStatus(t *testing.T) {
 	tests := []struct {
 		name             string
